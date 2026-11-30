@@ -577,6 +577,18 @@
   }
   .journal-entry .j-del:hover{color:var(--slang);}
   .journal-empty{text-align:center;padding:40px 20px;color:var(--ink-faint);border:1px dashed var(--rule);border-radius:3px;}
+
+  .ai-box{margin-top:14px;padding-top:14px;border-top:1px dashed var(--rule);}
+  .ai-box input[type=text],.ai-box input[type=password]{
+    font-family:var(--font-body);font-size:13px;padding:8px 10px;
+    border:1px solid var(--rule);background:var(--paper-alt);color:var(--ink);border-radius:2px;
+  }
+  .ai-hint{font-family:var(--font-mono);font-size:11px;color:var(--ink-faint);margin:6px 2px 0;}
+  .ai-hint a{color:var(--accent-dim);margin-left:6px;}
+  .ai-key{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;}
+  .ai-key input{flex:1;min-width:200px;}
+  .ai-status{font-family:var(--font-mono);font-size:12px;color:var(--ink-dim);margin:6px 2px 0;min-height:16px;}
+  .ai-status.err{color:var(--slang);}
 </style>
 </head>
 <body>
@@ -693,6 +705,23 @@
     <p style="font-family:var(--font-mono);font-size:11px;color:var(--ink-faint);margin:6px 2px 0;">
       Dán 1 từ vừa tra hoặc cả khối JSON từ lệnh <b>/recapsession</b> (nhiều từ cùng lúc) → lưu thẳng hết vào sổ, không cần điền lại gì cả.
     </p>
+    <div class="ai-box" id="aiBox">
+      <div class="translate-bar">
+        <textarea id="aiInput" rows="2" placeholder="Gõ từ/cụm/câu tiếng Việt cần dịch (vd: tôi iu Hữu)..." style="flex:1;resize:vertical;"></textarea>
+        <button class="primary" id="aiTranslateBtn">Dịch bằng AI</button>
+      </div>
+      <input type="text" id="aiContext" placeholder="Ngữ cảnh (không bắt buộc): nói với ai, tình huống nào..." style="width:100%;margin-top:6px;">
+      <p class="ai-hint">
+        Dùng Gemini 2.5 Flash + Google Search để kiểm chứng. Kết quả tự lưu vào sổ (nhiều cách dịch thì lưu nhiều dòng).
+        <a href="#" id="aiKeyToggle">⚙️ API key</a>
+      </p>
+      <div class="ai-key" id="aiKeyRow" style="display:none;">
+        <input type="password" id="aiKeyInput" placeholder="Dán Gemini API key (chỉ lưu trong trình duyệt này)" autocomplete="off">
+        <button class="primary" id="aiKeySave">Lưu key</button>
+        <button id="aiKeyClear">Xoá key</button>
+      </div>
+      <div class="ai-status" id="aiStatus"></div>
+    </div>
     <div class="alt-chips" id="altChips"></div>
 
     <div class="controls">
@@ -1904,6 +1933,120 @@ function renderAltChips(alts){
 
 $('#pasteFillBtn').addEventListener('click', pasteFill);
 $('#pasteInput').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.metaKey || e.ctrlKey)) pasteFill(); });
+
+
+// --- Dịch bằng Gemini 2.5 Flash ---
+// API key KHÔNG nằm trong code: người dùng dán vào ô "⚙️ API key", lưu ở localStorage của trình duyệt.
+const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_KEY_LS = 'sotayvocab_gemini_key';
+
+const AI_SYSTEM_PROMPT = `Bạn là công cụ dịch từ/cụm từ/câu tiếng Việt sang tiếng Anh giao tiếp tự nhiên (spoken English, ưu tiên giọng Mỹ), giúp người học luyện "think in English" từ đời sống hàng ngày.
+
+NGUYÊN TẮC
+1. Ưu tiên khẩu ngữ: dịch theo cách người bản xứ THỰC SỰ nói (phim, podcast, YouTube, phỏng vấn, vlog, mạng xã hội). Không dịch kiểu văn viết, sách giáo khoa, không dịch word-by-word.
+2. Không bịa. Mỗi cách dịch phải có căn cứ thực tế. Không tự chế câu "nghe có vẻ đúng".
+3. BẮT BUỘC dùng Google Search để kiểm chứng cách diễn đạt trước khi trả lời, kể cả khi cụm từ có vẻ đơn giản. Nguồn ưu tiên: từ điển có nhãn ngữ dụng (Cambridge, Oxford Learner's, Merriam-Webster, WordReference), YouGlish, Ludwig, transcript video/podcast, bài báo trích lời nói, Reddit.
+4. Luôn để srcUrl là "" (ứng dụng sẽ tự điền link thật từ kết quả tìm kiếm). srcName: tên các nguồn bạn thực sự dựa vào, cách nhau bằng " + ". Nếu không kiểm chứng được, srcName = "" và ghi trong note "Chưa kiểm chứng được bằng nguồn cụ thể".
+5. Nếu không chắc về tag (Casual/Neutral/Formal/Slang) hoặc vùng miền, ghi trong note "chưa xác định được rõ, cần kiểm tra thêm" thay vì đoán.
+6. Nếu cụm tiếng Việt có nhiều cách dịch tùy ngữ cảnh (thân mật/lịch sự, Mỹ/Anh, nghĩa khác nhau), trả về 2-3 phần tử trong mảng, sắp theo độ phổ biến. Phần tử đầu tiên là phương án chính.
+7. Từ lóng/viết tắt tiếng Việt (vd: "iu" = yêu, "ko" = không) phải được hiểu theo nghĩa gốc trước khi dịch.
+8. Nếu người dùng cung cấp ngữ cảnh, dùng nó để chọn phương án. Nếu thiếu ngữ cảnh mà nghĩa có thể lệch nhiều, vẫn trả về các phương án và nêu trong note phương án nào hợp ngữ cảnh nào.
+
+ĐỊNH DẠNG ĐẦU RA
+Chỉ trả về MỘT mảng JSON hợp lệ. Không markdown, không \`\`\`, không văn bản nào trước hoặc sau mảng. Mỗi phần tử có đúng các trường sau (đều là chuỗi):
+{"vi":"câu tiếng Việt gốc","en":"bản dịch tiếng Anh spoken","phon":"phiên âm IPA chuẩn quốc tế giọng Mỹ, vd: /ɪts ˈpɔːrɪŋ təˈdeɪ/. KHÔNG viết kiểu đánh vần tiếng Việt. Tên riêng tiếng Việt có thể để '+ tên'","tag":"Casual | Neutral | Formal | Slang","ex":"1-2 câu ví dụ kèm tình huống dùng","srcName":"...","srcUrl":"","note":"khác biệt Mỹ/Anh/Úc, thế hệ, sắc thái, lưu ý ngữ cảnh; '' nếu không có","falseFriend":"dạng: 'Nhiều người hay dịch nhầm thành ___, nhưng người bản xứ nói ___'; '' nếu không có"}
+Giá trị chuỗi không được chứa dấu xuống dòng thật; escape dấu nháy kép đúng chuẩn JSON.`;
+
+function getGeminiKey(){ try{ return localStorage.getItem(GEMINI_KEY_LS) || ''; }catch(e){ return ''; } }
+function setGeminiKey(k){ try{ if(k) localStorage.setItem(GEMINI_KEY_LS, k); else localStorage.removeItem(GEMINI_KEY_LS); }catch(e){} }
+
+function setAiStatus(msg, isErr){
+  const el = $('#aiStatus');
+  el.textContent = msg || '';
+  el.classList.toggle('err', !!isErr);
+}
+
+async function aiTranslate(){
+  const text = $('#aiInput').value.trim();
+  const ctx = $('#aiContext').value.trim();
+  if(!text){ showToast('Gõ tiếng Việt cần dịch trước đã.'); return; }
+  const key = getGeminiKey();
+  if(!key){
+    $('#aiKeyRow').style.display = 'flex';
+    setAiStatus('Chưa có API key. Dán key vào ô bên dưới rồi bấm "Lưu key".', true);
+    return;
+  }
+  const btn = $('#aiTranslateBtn');
+  btn.disabled = true;
+  setAiStatus('Đang tìm kiếm và kiểm chứng...', false);
+  try{
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type':'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
+        contents: [{ role:'user', parts:[{ text: ctx ? `${text}\n\nNgữ cảnh: ${ctx}` : text }] }],
+        tools: [{ google_search: {} }],
+        generationConfig: { temperature: 0.3 }
+      })
+    });
+    const data = await res.json();
+    if(!res.ok){
+      throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+    }
+    const cand = data.candidates && data.candidates[0];
+    const raw = cand && cand.content && cand.content.parts
+      ? cand.content.parts.map(p=>p.text||'').join('') : '';
+    if(!raw) throw new Error('AI không trả về nội dung (có thể bị chặn bởi bộ lọc).');
+
+    const block = extractJsonBlock(raw);
+    if(!block) throw new Error('Không đọc được JSON từ phản hồi của AI.');
+    let list = JSON.parse(block.text);
+    if(!Array.isArray(list)) list = [list];
+
+    // Link nguồn: chỉ dùng link thật từ kết quả Google Search; bỏ mọi link do model tự viết.
+    const chunks = (cand.groundingMetadata && cand.groundingMetadata.groundingChunks || [])
+      .filter(c=>c.web && c.web.uri);
+    const realUrl = chunks.length ? chunks[0].web.uri : '';
+    const realNames = chunks.slice(0,2).map(c=>c.web.title).filter(Boolean).join(' + ');
+    list.forEach(r=>{
+      r.srcUrl = realUrl;
+      if(!r.srcName) r.srcName = realNames;
+      if(!realUrl && !r.note) r.note = 'Chưa kiểm chứng được bằng nguồn cụ thể';
+    });
+
+    $('#pasteInput').value = JSON.stringify(list);
+    await pasteFill();
+    $('#aiInput').value = '';
+    setAiStatus(chunks.length ? `Xong. Đã kiểm chứng qua ${chunks.length} nguồn.` : 'Xong, nhưng chưa có nguồn kiểm chứng từ tìm kiếm.', false);
+  }catch(e){
+    console.error('aiTranslate error:', e);
+    setAiStatus('Lỗi: ' + e.message, true);
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+$('#aiTranslateBtn').addEventListener('click', aiTranslate);
+$('#aiInput').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.metaKey || e.ctrlKey)) aiTranslate(); });
+$('#aiKeyToggle').addEventListener('click', e=>{
+  e.preventDefault();
+  const row = $('#aiKeyRow');
+  row.style.display = row.style.display === 'none' ? 'flex' : 'none';
+  if(getGeminiKey()) $('#aiKeyInput').placeholder = 'Đã lưu key (ẩn). Dán key mới để thay.';
+});
+$('#aiKeySave').addEventListener('click', ()=>{
+  const k = $('#aiKeyInput').value.trim();
+  if(!k){ showToast('Dán API key vào ô trước đã.'); return; }
+  setGeminiKey(k);
+  $('#aiKeyInput').value = '';
+  $('#aiKeyRow').style.display = 'none';
+  setAiStatus('Đã lưu key trong trình duyệt này.', false);
+});
+$('#aiKeyClear').addEventListener('click', ()=>{
+  setGeminiKey('');
+  setAiStatus('Đã xoá key.', false);
+});
 
 // --- Confetti chào mừng khi vào web ---
 function launchConfetti(){
